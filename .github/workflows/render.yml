@@ -1,0 +1,53 @@
+name: wan-test-render
+on:
+  workflow_dispatch:
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Checkout engine files
+        uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Clone ComfyUI + GGUF node
+        run: |
+          git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git ComfyUI
+          git clone --depth 1 https://github.com/city96/ComfyUI-GGUF.git ComfyUI/custom_nodes/ComfyUI-GGUF
+      - name: Install dependencies (CPU torch)
+        run: |
+          pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -r ComfyUI/requirements.txt
+          pip install -r ComfyUI/custom_nodes/ComfyUI-GGUF/requirements.txt
+      - name: Download models from HuggingFace
+        run: |
+          mkdir -p ComfyUI/models/diffusion_models ComfyUI/models/text_encoders ComfyUI/models/vae
+          curl -L --fail -o ComfyUI/models/diffusion_models/Wan2.1-T2V-1.3B-Q5_K_M.gguf "https://huggingface.co/samuelchristlie/Wan2.1-T2V-1.3B-GGUF/resolve/main/Wan2.1-T2V-1.3B-Q5_K_M.gguf"
+          curl -L --fail -o ComfyUI/models/text_encoders/umt5-xxl-encoder-Q4_K_S.gguf "https://huggingface.co/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q4_K_S.gguf"
+          curl -L --fail -o ComfyUI/models/vae/wan_2.1_vae.safetensors "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors"
+          ls -la ComfyUI/models/diffusion_models ComfyUI/models/text_encoders ComfyUI/models/vae
+      - name: Install engine files (cache nodes + workflows)
+        run: |
+          cp -r engine/cond_cache ComfyUI/custom_nodes/cond_cache
+          cp engine/workflow_encode.json engine/workflow_sample.json engine/run_render.py .
+      - name: Start ComfyUI server
+        run: |
+          cd ComfyUI && nohup python main.py --cpu --listen 127.0.0.1 --port 8188 > ../comfy.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -s -m 5 http://127.0.0.1:8188/system_stats > /dev/null; then echo "server up"; break; fi
+            sleep 10
+          done
+          curl -s http://127.0.0.1:8188/system_stats | head -c 300
+      - name: Stage 1 — text encode (umt5-xxl, cached to disk)
+        run: python run_render.py workflow_encode.json
+      - name: Stage 2 — sample + VAE decode (uses cached conditioning)
+        run: python run_render.py workflow_sample.json
+      - name: Upload test clip
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-clip
+          path: ComfyUI/output/**/*.mp4
+          if-no-files-found: error
