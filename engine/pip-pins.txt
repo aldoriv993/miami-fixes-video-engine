@@ -1,0 +1,6 @@
+# Cache key anchor for setup-python's pip cache (render.yml).
+# Lists the pinned direct installs so the pip cache invalidates when they change.
+# The full dependency sets still come from ComfyUI/requirements.txt and
+# ComfyUI-GGUF/requirements.txt at their pinned commits.
+torch==2.16.0
+torchvision==0.29.2
