@@ -1,6 +1,35 @@
 name: wan-test-render
+
+# Vic's own engine (Wan 2.1 1.3B + ComfyUI-GGUF) running on his own GitHub
+# account's Actions runner. The repo went PUBLIC on 2026-12-27, so the
+# standard runner is the public-repo spec: 4 vCPU / 16 GB RAM / 14 GB SSD,
+# minutes free (GitHub-hosted runners reference). The local cell's ~6 GB
+# usable RAM OOM-kills the umt5-xxl encode; the runner has the headroom.
+# Versions are PINNED to the locally proven combo (SETUP-PLAYBOOK.md S6-D3):
+# ComfyUI 0.50.0 (3640a9f) + ComfyUI-GGUF 6ea2651 + torch 2.16.0+cpu.
+# Manual dispatch only. Produces the test clip as a downloadable artifact.
+#
+# SPEED v2 (2026-12-27, at Vic's "make it faster"; measured baseline:
+# attempt 2 = 1h 52m 39s at 20 steps, cold caches):
+# - pip downloads cached (keyed on engine/pip-pins.txt) — the torch CPU
+#   wheel is the single biggest setup download.
+# - The whole ComfyUI tree (code + models + saved conditioning) is cached
+#   under one key; on a hit the clone and model downloads become no-ops.
+#   First run under a new key pays full setup once and saves the tree.
+# - Stage 1 (umt5-xxl encode) is skipped when the saved conditioning for
+#   the test prompt is already in the tree (it persists via the cache).
+# - Sampling steps are a dispatch input; default dropped 20 -> 12 for the
+#   test render (the A/B spec comparison was settled at 20; 20 stays one
+#   input away for a full-quality run).
+
 on:
   workflow_dispatch:
+    inputs:
+      steps:
+        description: "Sampling steps (KSampler). 12 = fast test, 20 = original test setting."
+        required: false
+        default: "12"
+
 jobs:
   render:
     runs-on: ubuntu-latest
@@ -8,31 +37,58 @@ jobs:
     steps:
       - name: Checkout engine files
         uses: actions/checkout@v4
-      - name: Set up Python 3.12
+
+      - name: Set up Python 3.12 (pip cache on)
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Clone ComfyUI + GGUF node
+          cache: "pip"
+          cache-dependency-path: engine/pip-pins.txt
+
+      - name: Restore cached engine tree (code + models + conditioning)
+        uses: actions/cache@v4
+        with:
+          path: ComfyUI
+          key: wan-engine-tree-v1-comfy3640a9f-gguf6ea2651-dit1087410400-enc3497596768-vae253815318
+
+      - name: Clone ComfyUI + GGUF node (pinned; skipped on tree-cache hit)
         run: |
-          git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git ComfyUI
-          git clone --depth 1 https://github.com/city96/ComfyUI-GGUF.git ComfyUI/custom_nodes/ComfyUI-GGUF
-      - name: Install dependencies (CPU torch)
+          if [ -f ComfyUI/main.py ]; then
+            echo "Tree cache hit — clone skipped."
+          else
+            git clone https://github.com/comfyanonymous/ComfyUI.git ComfyUI
+            git -C ComfyUI checkout 3640a9f
+            git clone https://github.com/city96/ComfyUI-GGUF.git ComfyUI/custom_nodes/ComfyUI-GGUF
+            git -C ComfyUI/custom_nodes/ComfyUI-GGUF checkout 6ea2651
+          fi
+
+      - name: Install dependencies (CPU torch, pinned)
         run: |
           pip install --upgrade pip
-          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install torch==2.16.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
           pip install -r ComfyUI/requirements.txt
           pip install -r ComfyUI/custom_nodes/ComfyUI-GGUF/requirements.txt
-      - name: Download models from HuggingFace
+
+      - name: Download models from HuggingFace (skips files cached at the right size)
         run: |
           mkdir -p ComfyUI/models/diffusion_models ComfyUI/models/text_encoders ComfyUI/models/vae
-          curl -L --fail -o ComfyUI/models/diffusion_models/Wan2.1-T2V-1.3B-Q5_K_M.gguf "https://huggingface.co/samuelchristlie/Wan2.1-T2V-1.3B-GGUF/resolve/main/Wan2.1-T2V-1.3B-Q5_K_M.gguf"
-          curl -L --fail -o ComfyUI/models/text_encoders/umt5-xxl-encoder-Q4_K_S.gguf "https://huggingface.co/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q4_K_S.gguf"
-          curl -L --fail -o ComfyUI/models/vae/wan_2.1_vae.safetensors "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors"
+          dl() {
+            if [ -f "$2" ] && [ "$(stat -c%s "$2")" = "$3" ]; then echo "OK cached: $2 ($3 bytes)"; return 0; fi
+            echo "Downloading $2"
+            curl -L --fail -C - -o "$2" "$1"
+            [ "$(stat -c%s "$2")" = "$3" ] || { echo "SIZE MISMATCH: $2"; exit 1; }
+          }
+          dl "https://huggingface.co/samuelchristlie/Wan2.1-T2V-1.3B-GGUF/resolve/main/Wan2.1-T2V-1.3B-Q5_K_M.gguf" ComfyUI/models/diffusion_models/Wan2.1-T2V-1.3B-Q5_K_M.gguf 1087410400
+          dl "https://huggingface.co/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q4_K_S.gguf" ComfyUI/models/text_encoders/umt5-xxl-encoder-Q4_K_S.gguf 3497596768
+          dl "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors" ComfyUI/models/vae/wan_2.1_vae.safetensors 253815318
           ls -la ComfyUI/models/diffusion_models ComfyUI/models/text_encoders ComfyUI/models/vae
+
       - name: Install engine files (cache nodes + workflows)
         run: |
-          cp -r engine/cond_cache ComfyUI/custom_nodes/cond_cache
+          mkdir -p ComfyUI/custom_nodes/cond_cache
+          cp -r engine/cond_cache/. ComfyUI/custom_nodes/cond_cache/
           cp engine/workflow_encode.json engine/workflow_sample.json engine/run_render.py .
+
       - name: Start ComfyUI server
         run: |
           cd ComfyUI && nohup python main.py --cpu --listen 127.0.0.1 --port 8188 > ../comfy.log 2>&1 &
@@ -41,10 +97,22 @@ jobs:
             sleep 10
           done
           curl -s http://127.0.0.1:8188/system_stats | head -c 300
-      - name: Stage 1 — text encode (umt5-xxl, cached to disk)
-        run: python run_render.py workflow_encode.json
+
+      - name: Stage 1 — text encode (umt5-xxl; skipped when conditioning is already saved)
+        run: |
+          if [ -f ComfyUI/custom_nodes/cond_cache/saved/pos_jk.safetensors ] && [ -f ComfyUI/custom_nodes/cond_cache/saved/neg_jk.safetensors ]; then
+            echo "Saved conditioning found — encode skipped."
+          else
+            python run_render.py workflow_encode.json
+          fi
+
       - name: Stage 2 — sample + VAE decode (uses cached conditioning)
-        run: python run_render.py workflow_sample.json
+        run: |
+          jq --argjson s "${{ inputs.steps }}" '."8".inputs.steps = $s' workflow_sample.json > workflow_sample_run.json
+          mv workflow_sample_run.json workflow_sample.json
+          grep -o '"steps":[^,]*' workflow_sample.json
+          python run_render.py workflow_sample.json
+
       - name: Upload test clip
         uses: actions/upload-artifact@v4
         with:
